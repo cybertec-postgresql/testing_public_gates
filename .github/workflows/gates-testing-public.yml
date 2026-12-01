@@ -37,7 +37,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          if [ -z "$BASE" ] \vert{}\vert{} [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
             RANGE="$HEAD"
           else
             RANGE="$BASE..$HEAD"
@@ -426,4 +426,97 @@ jobs:
                   for res in run.get("results", []):
                       r_id = res.get("ruleId", "unknown")
                       rule = rules.get(r_id, {})
-                      cwe_label, score, vector = rule.get("_cra_meta", ("N/A", 5.0,
+                      cwe_label, score, vector = rule.get("_cra_meta", ("N/A", 5.0, "N/A"))
+                      if score > max_score:
+                          max_score = score
+
+                      res["level"] = "error" if score >= 7.0 else "warning"
+
+                      loc = res.get("locations", [{}])[0].get("physicalLocation", {})
+                      uri = loc.get("artifactLocation", {}).get("uri", "unknown")
+                      line = loc.get("region", {}).get("startLine", 1)
+
+                      msg = res.get("message", {}).get("text", "")
+                      res["message"]["text"] = f"[CVSS: {score:.1f} | {cwe_label} | {vector}] {msg}"
+
+                      status = get_severity_word(score)
+                      findings_table.append(f"| `{uri}:{line}` | `{r_id}` | `{cwe_label}` | **{score:.1f}** | `{vector}` | {status} |")
+
+              for run in data.get("runs", []):
+                  for r in run.get("tool", {}).get("driver", {}).get("rules", []):
+                      r.pop("_cra_meta", None)
+
+              with open(filepath, "w") as f:
+                  json.dump(data, f, indent=2)
+
+          enrich_sarif("gitleaks.sarif", default_cwe="CWE-798", is_secret=True)
+          enrich_sarif("semgrep.sarif", default_cwe=None, is_secret=False)
+          enrich_sarif("dependencies.sarif", default_cwe=None, is_secret=False)
+
+          with open("cvss_report.md", "w") as f:
+              f.write("### 🛡️ CRA Security & CVSS Gate Report\n\n")
+              if not findings_table:
+                  f.write("✅ **No security vulnerabilities found (Max CVSS: 0.0).**\n")
+              else:
+                  f.write(f"**Highest detected CVSS Score:** `{max_score:.1f} / 10.0` (Blocking threshold: `7.0`)\n\n")
+                  f.write("| File:Line | Rule | CWE | CVSS Score | CVSS Vector / Source | Gate Status |\n")
+                  f.write("| :--- | :--- | :--- | :--- | :--- | :--- |\n")
+                  for row in findings_table:
+                      f.write(row + "\n")
+
+          with open("max_score.txt", "w") as f:
+              f.write(str(max_score))
+          EOF
+          cat cvss_report.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Post CVSS record table as PR comment
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('cvss_report.md')) return;
+            const body = fs.readFileSync('cvss_report.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.rest.issues.listComments({ owner, repo, issue_number });
+            const botComment = comments.data.find(c => c.body && c.body.includes('CRA Security & CVSS Gate Report'));
+            if (botComment) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: botComment.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Upload Semgrep SARIF to code scanning
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@5ba2889ada762081db2c4f32a729827dce632c7b # v3
+        with:
+          sarif_file: semgrep.sarif
+
+      - name: Upload Gitleaks SARIF to code scanning
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@5ba2889ada762081db2c4f32a729827dce632c7b # v3
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - name: Upload Dependency SARIF to code scanning
+        if: always() && hashFiles('dependencies.sarif') != ''
+        uses: github/codeql-action/upload-sarif@5ba2889ada762081db2c4f32a729827dce632c7b # v3
+        with:
+          sarif_file: dependencies.sarif
+          category: dependency-review
+
+      - name: Remove temporary CRA config before final check
+        if: always()
+        run: rm -rf _cra_config
+
+      - name: Block PR if CVSS >= 7.0
+        if: always()
+        run: |
+          SCORE=$(cat max_score.txt)
+          echo "Max detected CVSS Score is: $SCORE"
+          python3 -c "import sys; s=float('$SCORE'); sys.exit(1 if s >= 7.0 else 0)" || {
+            echo "::error::PR blocked! At least one vulnerability has a CVSS score of >= 7.0 (Detected: $SCORE)."
+            exit 1
+          }
